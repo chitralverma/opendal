@@ -153,8 +153,10 @@ pub(super) fn simulate_list(
         && cap.list_with_start_after()
         && walk.pattern.walks_below(position)
     {
-        let root = if directories[0].path.starts_with(prefix) {
-            directories[0].path.clone()
+        let start = &directories[0];
+        let listed = walk.listed_path(&start.path, &start.positions);
+        let root = if listed.starts_with(prefix) {
+            listed
         } else {
             path.to_owned()
         };
@@ -207,13 +209,24 @@ struct Walk {
 }
 
 impl Walk {
-    fn list(&self, path: &str, recursive: bool, after: Option<&str>) -> Result<oio::Lister> {
+    fn list(
+        &self,
+        path: &str,
+        positions: &[usize],
+        recursive: bool,
+        after: Option<&str>,
+    ) -> Result<oio::Lister> {
         let mut args = self.args.clone();
         args.set_recursive(recursive);
         if let Some(after) = after {
             args.set_start_after(after)?;
         }
-        let lister = self.inner.list(&self.ctx, path, args)?;
+        let lister = if recursive {
+            self.inner.list(&self.ctx, path, args)?
+        } else {
+            self.inner
+                .list(&self.ctx, &self.listed_path(path, positions), args)?
+        };
         if recursive {
             Ok(Box::new(FilteredLister {
                 inner: lister,
@@ -226,6 +239,19 @@ impl Walk {
             }))
         } else {
             Ok(lister)
+        }
+    }
+
+    /// The key prefix to list for the children of `path` that can match at `positions`.
+    /// A service with native recursive listing lists any key prefix.
+    fn listed_path(&self, path: &str, positions: &[usize]) -> String {
+        let prefix = self.pattern.literal_prefix(positions);
+        if prefix.is_empty() || !self.inner.capability().list_with_recursive() {
+            path.to_owned()
+        } else if path == "/" {
+            prefix.to_owned()
+        } else {
+            format!("{path}{prefix}")
         }
     }
 
@@ -401,6 +427,7 @@ impl Directory {
     fn prefetch(&mut self, walk: &Arc<Walk>, permit: OwnedSemaphorePermit) -> Result<()> {
         let walk = walk.clone();
         let path = self.path.clone();
+        let positions = self.positions.clone();
         let recursive = self.recursive;
         let after = self.after.clone();
         let started = Arc::new(AtomicBool::new(false));
@@ -411,7 +438,7 @@ impl Directory {
             if task_started.swap(true, Ordering::AcqRel) {
                 return Ok(None);
             }
-            let mut lister = walk.list(&path, recursive, after.as_deref())?;
+            let mut lister = walk.list(&path, &positions, recursive, after.as_deref())?;
             let entry = {
                 let mut next = pin!(lister.next());
                 // The outer TimeoutLayer covers the foreground walk. Use the
@@ -453,8 +480,12 @@ impl Directory {
             }
         }
         if matches!(self.listing, Listing::Unopened) {
-            self.listing =
-                Listing::Open(walk.list(&self.path, self.recursive, self.after.as_deref())?);
+            self.listing = Listing::Open(walk.list(
+                &self.path,
+                &self.positions,
+                self.recursive,
+                self.after.as_deref(),
+            )?);
         }
         let Listing::Open(lister) = &mut self.listing else {
             unreachable!("directory listing is open");

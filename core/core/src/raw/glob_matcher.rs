@@ -86,6 +86,24 @@ impl GlobPattern {
         self.segments.len() > 1 || matches!(self.segments[0], Segment::Recursive)
     }
 
+    /// The text that starts every name that matches at `positions`, or an empty string.
+    pub(crate) fn literal_prefix(&self, positions: &[usize]) -> &str {
+        let prefix = match positions {
+            [position] => match &self.segments[*position] {
+                Segment::Literal(value) => value.as_str(),
+                Segment::Glob(matcher) => matcher.prefix.as_str(),
+                Segment::Recursive => "",
+            },
+            _ => "",
+        };
+        // Backslashes and drive prefixes can have path semantics on some services.
+        if prefix.contains(['\\', ':']) {
+            ""
+        } else {
+            prefix
+        }
+    }
+
     /// Whether a guided walk from a directory at `position` lists more than that directory.
     pub(crate) fn walks_below(&self, position: usize) -> bool {
         self.segments.len() > position + 1
@@ -182,6 +200,8 @@ impl Segment {
 #[derive(Debug)]
 struct SegmentMatcher {
     tokens: Vec<Token>,
+    /// The literal characters that start every match.
+    prefix: String,
 }
 
 #[derive(Debug)]
@@ -251,7 +271,14 @@ impl SegmentMatcher {
         if !alternations.is_empty() {
             return Err(invalid("unterminated alternation in glob pattern"));
         }
-        Ok(Self { tokens })
+        let prefix = tokens
+            .iter()
+            .map_while(|token| match token {
+                Token::Literal(ch) => Some(*ch),
+                _ => None,
+            })
+            .collect();
+        Ok(Self { tokens, prefix })
     }
 
     fn matches_any_name(&self) -> bool {
