@@ -143,10 +143,16 @@ pub(super) fn simulate_list(
         pattern,
         args,
         base: base.to_owned(),
+        lists_key_prefixes: cap.list_with_recursive() && cap.list_with_start_after(),
     });
     let mut directories = Vec::new();
     if can_match {
-        directories.push(Directory::new(directory, vec![position], false, false));
+        directories.push(Directory::new(
+            directory.clone(),
+            vec![position],
+            false,
+            false,
+        ));
     }
     let mut probe = None;
     if can_match
@@ -156,7 +162,12 @@ pub(super) fn simulate_list(
     {
         let mut args = walk.args.clone();
         args.set_recursive(true);
-        probe = srv.list(ctx, &root, args).ok();
+        let listed = if root == directory {
+            walk.listed_path(&root, &[position])
+        } else {
+            root.clone()
+        };
+        probe = srv.list(ctx, &listed, args).ok();
     }
     let phase = match probe {
         Some(lister) => Phase::Probe {
@@ -187,13 +198,20 @@ struct Walk {
     pattern: Arc<GlobPattern>,
     args: OpList,
     base: String,
+    /// The service lists the keys that start with a path that does not end with `/`.
+    lists_key_prefixes: bool,
 }
 
 impl Walk {
-    fn list(&self, path: &str, recursive: bool) -> Result<oio::Lister> {
+    fn list(&self, path: &str, positions: &[usize], recursive: bool) -> Result<oio::Lister> {
         let mut args = self.args.clone();
         args.set_recursive(recursive);
-        let lister = self.inner.list(&self.ctx, path, args)?;
+        let lister = if recursive {
+            self.inner.list(&self.ctx, path, args)?
+        } else {
+            self.inner
+                .list(&self.ctx, &self.listed_path(path, positions), args)?
+        };
         if recursive {
             Ok(Box::new(FilteredLister {
                 inner: lister,
@@ -206,6 +224,18 @@ impl Walk {
             }))
         } else {
             Ok(lister)
+        }
+    }
+
+    /// The key prefix that lists the children of directory `path` that can match at `positions`.
+    fn listed_path(&self, path: &str, positions: &[usize]) -> String {
+        let prefix = self.pattern.literal_prefix(positions);
+        if prefix.is_empty() || !self.lists_key_prefixes {
+            path.to_owned()
+        } else if path == "/" {
+            prefix
+        } else {
+            format!("{path}{prefix}")
         }
     }
 
@@ -298,6 +328,7 @@ impl Directory {
     fn prefetch(&mut self, walk: &Arc<Walk>, permit: OwnedSemaphorePermit) -> Result<()> {
         let walk = walk.clone();
         let path = self.path.clone();
+        let positions = self.positions.clone();
         let recursive = self.recursive;
         let started = Arc::new(AtomicBool::new(false));
         let task_started = started.clone();
@@ -307,7 +338,7 @@ impl Directory {
             if task_started.swap(true, Ordering::AcqRel) {
                 return Ok(None);
             }
-            let mut lister = walk.list(&path, recursive)?;
+            let mut lister = walk.list(&path, &positions, recursive)?;
             let entry = {
                 let mut next = pin!(lister.next());
                 // The outer TimeoutLayer covers the foreground walk. Use the
@@ -349,7 +380,7 @@ impl Directory {
             }
         }
         if matches!(self.listing, Listing::Unopened) {
-            self.listing = Listing::Open(walk.list(&self.path, self.recursive)?);
+            self.listing = Listing::Open(walk.list(&self.path, &self.positions, self.recursive)?);
         }
         let Listing::Open(lister) = &mut self.listing else {
             unreachable!("directory listing is open");

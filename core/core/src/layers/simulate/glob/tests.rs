@@ -451,33 +451,6 @@ async fn services_without_recursive_listing_keep_the_walk() -> Result<()> {
 }
 
 #[tokio::test]
-async fn walk_filters_one_recursive_listing_below_a_matched_directory() -> Result<()> {
-    let inner = Arc::new(ListFixture {
-        recursive: true,
-        entries: vec![
-            oio::Entry::new("logs/", MetadataBuilder::dir().build()),
-            oio::Entry::new("logs/a/x.json", MetadataBuilder::file(0).build()),
-            oio::Entry::new("t/", MetadataBuilder::dir().build()),
-        ],
-        ..ListFixture::new(&[])
-    });
-    let op = Operator::from_parts(OperationContext::default(), inner.clone())
-        .layer(SimulateLayer::default());
-    let entries = op.list_with("/").glob("logs/**").await?;
-    assert_eq!(
-        entries.iter().map(Entry::path).collect::<Vec<_>>(),
-        ["logs/", "logs/a/", "logs/a/x.json"]
-    );
-    let requests = inner.requests.lock().unwrap();
-    let requests: Vec<_> = requests
-        .iter()
-        .map(|(path, args)| (path.as_str(), args.recursive()))
-        .collect();
-    assert_eq!(requests, [("/", false), ("logs/", true)]);
-    Ok(())
-}
-
-#[tokio::test]
 async fn services_without_start_after_walk_patterns_that_skip_directories() -> Result<()> {
     let inner = Arc::new(ListFixture {
         recursive: true,

@@ -375,9 +375,12 @@ async fn recursive_page_returns_the_walk_entries() {
             let requests = scan.take_requests();
             let (probe, rest) = requests.split_first().expect("the probe sends a request");
             assert!(probe.1 && probe.3 == limit, "one recursive request");
-            // Either the page holds the whole listing, or the walk runs unchanged.
+            // Either the page holds the whole listing, or the walk lists the same
+            // directories with no more requests.
             assert!(
-                rest.is_empty() || rest == walked,
+                rest.is_empty()
+                    || (listed_directories(&rest) == listed_directories(&walked)
+                        && rest.len() <= walked.len()),
                 "{path:?} {pattern:?} limit {limit:?}"
             );
             if limit.is_none() {
@@ -388,6 +391,18 @@ async fn recursive_page_returns_the_walk_entries() {
         }
     }
     assert!(whole > 0 && walked_after > 0);
+}
+
+/// The directories of non-recursive requests, without the key prefix of a name.
+fn listed_directories(requests: &[Request]) -> BTreeSet<&str> {
+    requests
+        .iter()
+        .filter(|request| !request.1)
+        .map(|request| match request.0.rfind('/') {
+            Some(index) => &request.0[..=index],
+            None => "/",
+        })
+        .collect()
 }
 
 /// `s/d000/` to `s/d199/` each hold `_meta.json` and `below_each` keys below
@@ -459,7 +474,64 @@ async fn services_that_do_not_report_pages_keep_the_walk() {
         paths(&hidden.operator(), "/", "s/*/_meta.json", None).await,
         expected
     );
-    assert_eq!(hidden.take_requests(), walk.take_requests());
+    let mut walked = vec![("s/".to_owned(), false, None, None)];
+    walked.extend((0..200).map(|directory| (format!("s/d{directory:03}/"), false, None, None)));
+    assert_eq!(walk.take_requests(), walked);
+    let mut listed = vec![("s/".to_owned(), false, None, None)];
+    listed.extend(
+        (0..200).map(|directory| (format!("s/d{directory:03}/_meta.json"), false, None, None)),
+    );
+    assert_eq!(hidden.take_requests(), listed);
+}
+
+#[tokio::test]
+async fn walk_lists_the_literal_prefix_of_a_component() {
+    let mut keys = vec![
+        "logs/".to_owned(),
+        "logs/a/x.json".to_owned(),
+        "t/".to_owned(),
+    ];
+    keys.extend((0..10_000).map(|file| format!("wide/f{file:05}.parquet")));
+    let [prefix, walk] = ObjectStore::pair(keys);
+    let wide: Vec<_> = (10..20)
+        .map(|file| format!("wide/f000{file}.parquet"))
+        .collect();
+    let cases = [
+        (
+            "logs/**",
+            vec![
+                "logs/".to_owned(),
+                "logs/a/".to_owned(),
+                "logs/a/x.json".to_owned(),
+            ],
+            vec![("logs", false), ("logs/", true)],
+            vec![("/", false), ("logs/", true)],
+        ),
+        (
+            "wide/f0001*",
+            wide,
+            vec![("wide/f0001", false)],
+            vec![("wide/", false); 10],
+        ),
+    ];
+    for (pattern, expected, prefix_requests, walk_requests) in cases {
+        for (service, requests) in [(&prefix, prefix_requests), (&walk, walk_requests)] {
+            assert_eq!(
+                paths(&service.operator(), "/", pattern, None).await,
+                expected
+            );
+            let sent: Vec<_> = service
+                .take_requests()
+                .into_iter()
+                .map(|request| (request.0, request.1))
+                .collect();
+            let requests: Vec<_> = requests
+                .into_iter()
+                .map(|(path, recursive)| (path.to_owned(), recursive))
+                .collect();
+            assert_eq!(sent, requests, "{pattern}");
+        }
+    }
 }
 
 #[tokio::test]
