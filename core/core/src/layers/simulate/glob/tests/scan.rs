@@ -292,6 +292,17 @@ impl Execute for Spawn {
     }
 }
 
+/// Spawns tasks and counts them.
+#[derive(Default)]
+struct CountingSpawn(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Execute for CountingSpawn {
+    fn execute(&self, task: BoxedStaticFuture<()>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::spawn(task);
+    }
+}
+
 /// Lists without reporting its pages, like a service lister that wraps pages.
 struct HiddenPages(oio::PageLister<Pages>);
 
@@ -609,12 +620,59 @@ async fn denied_key_prefixes_list_the_directory() {
         paths(&failing.operator(), "/", "s/*/_meta.json", None).await,
         expected
     );
+    // After the first denial, the walk lists whole directories.
     let requests = failing.take_requests();
     let denied = requests
         .iter()
         .filter(|request| request.0.ends_with("_meta.json"));
-    assert_eq!(denied.count(), 200);
-    assert_eq!(requests.len(), walk_requests + 200);
+    assert_eq!(denied.count(), 1);
+    assert_eq!(requests.len(), walk_requests + 1);
+}
+
+#[tokio::test]
+async fn walks_of_a_key_prefix_list_siblings_ahead() {
+    let keys = (0..1_200).map(|directory| format!("p/1{directory:04}/f.parquet"));
+    let [scan, walk] = ObjectStore::pair(keys);
+    let expected = paths(&walk.operator(), "/", "p/1*/f.parquet", None).await;
+    let executor = CountingSpawn::default();
+    let spawned = executor.0.clone();
+    let ctx = OperationContext::default().with_executor(Executor::with(executor));
+    assert_eq!(
+        paths(&scan.operator_with(ctx), "/", "p/1*/f.parquet", None).await,
+        expected
+    );
+    assert!(spawned.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(
+        scan.take_requests()
+            .iter()
+            .any(|request| request.0 == "p/1")
+    );
+}
+
+#[tokio::test]
+async fn denied_key_prefix_probes_list_the_directory() {
+    let [scan, _] =
+        ObjectStore::pair((0..200).map(|directory| format!("s/d{directory:03}/_meta.json")));
+    // A policy that allows only `prefix` values that end with `/`.
+    let failing = scan.failing(|prefix, _| {
+        (!prefix.ends_with('/')).then(|| Error::new(ErrorKind::PermissionDenied, "denied"))
+    });
+    let expected: Vec<_> = (100..200)
+        .map(|directory| format!("s/d{directory:03}/_meta.json"))
+        .collect();
+    assert_eq!(
+        paths(&failing.operator(), "/", "s/d1*/_meta.json", None).await,
+        expected
+    );
+    let requests: Vec<_> = failing
+        .take_requests()
+        .into_iter()
+        .map(|request| (request.0, request.1))
+        .collect();
+    assert_eq!(
+        requests,
+        [("s/d1".to_owned(), true), ("s/".to_owned(), true)]
+    );
 }
 
 #[tokio::test]

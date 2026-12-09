@@ -19,7 +19,6 @@ use std::collections::{HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::pin::pin;
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -144,6 +143,7 @@ pub(super) fn simulate_list(
         args,
         base: base.to_owned(),
         lists_key_prefixes: cap.list_with_recursive() && cap.list_with_start_after(),
+        key_prefix_denied: Arc::default(),
     });
     let mut directories = Vec::new();
     if can_match {
@@ -167,11 +167,16 @@ pub(super) fn simulate_list(
         } else {
             root.clone()
         };
-        probe = srv.list(ctx, &listed, args).ok();
+        let lists_key_prefix = listed != root;
+        probe = srv
+            .list(ctx, &listed, args)
+            .ok()
+            .map(|lister| (lister, lists_key_prefix));
     }
     let phase = match probe {
-        Some(lister) => Phase::Probe {
+        Some((lister, lists_key_prefix)) => Phase::Probe {
             lister,
+            lists_key_prefix,
             root,
             directories,
         },
@@ -200,6 +205,8 @@ struct Walk {
     base: String,
     /// The service lists the keys that start with a path that does not end with `/`.
     lists_key_prefixes: bool,
+    /// An access policy denied a key prefix, so the walk lists whole directories.
+    key_prefix_denied: Arc<AtomicBool>,
 }
 
 impl Walk {
@@ -213,6 +220,7 @@ impl Walk {
             Box::new(KeyPrefixLister {
                 lister: self.inner.list(&self.ctx, &listed, args.clone())?,
                 directory: Some((self.inner.clone(), self.ctx.clone(), path.to_owned(), args)),
+                denied: self.key_prefix_denied.clone(),
             })
         };
         if recursive {
@@ -233,7 +241,10 @@ impl Walk {
     /// The key prefix that lists the children of directory `path` that can match at `positions`.
     fn listed_path(&self, path: &str, positions: &[usize]) -> String {
         let prefix = self.pattern.literal_prefix(positions);
-        if prefix.is_empty() || !self.lists_key_prefixes {
+        if prefix.is_empty()
+            || !self.lists_key_prefixes
+            || self.key_prefix_denied.load(Ordering::Acquire)
+        {
             path.to_owned()
         } else if path == "/" {
             prefix
@@ -251,12 +262,12 @@ impl Walk {
     }
 }
 
-/// Return the entries of a listing that ends within its first page, in any
-/// order. Listing order is not guaranteed, so a partial page cannot stand in for the walk.
 /// Lists a key prefix, and lists the whole directory if an access policy denies the prefix.
 struct KeyPrefixLister {
     lister: oio::Lister,
+    /// The directory to list if the first request is denied.
     directory: Option<(Servicer, OperationContext, String, OpList)>,
+    denied: Arc<AtomicBool>,
 }
 
 impl List for KeyPrefixLister {
@@ -266,17 +277,29 @@ impl List for KeyPrefixLister {
                 let Some((inner, ctx, path, args)) = self.directory.take() else {
                     return Err(err);
                 };
+                self.denied.store(true, Ordering::Release);
                 self.lister = inner.list(&ctx, &path, args)?;
                 self.lister.next().await
             }
-            result => {
+            Err(err) => Err(err),
+            entry => {
                 self.directory = None;
-                result
+                entry
             }
         }
     }
+
+    fn next_buffered(&mut self, buffered: oio::BufferedEntries) -> Option<oio::Entry> {
+        let entry = self.lister.next_buffered(buffered);
+        if entry.is_some() {
+            self.directory = None;
+        }
+        entry
+    }
 }
 
+/// Return the entries of a listing that ends within its first page, in any
+/// order. Listing order is not guaranteed, so a partial page cannot stand in for the walk.
 async fn whole_page(lister: &mut oio::Lister) -> Result<Option<VecDeque<oio::Entry>>> {
     lister.fetch_page(oio::BufferedEntries).await?;
     let mut entries = VecDeque::new();
@@ -506,6 +529,8 @@ enum Phase {
     /// One recursive request, which replaces the walk if its page holds the whole listing.
     Probe {
         lister: oio::Lister,
+        /// The probe lists a key prefix below `root`.
+        lists_key_prefix: bool,
         root: String,
         directories: Vec<Directory>,
     },
@@ -521,11 +546,26 @@ impl List for GuidedLister {
     async fn next(&mut self) -> Result<Option<oio::Entry>> {
         if let Phase::Probe {
             lister,
+            lists_key_prefix,
             root,
             directories,
         } = &mut self.phase
         {
-            let page = match whole_page(lister).await {
+            let mut result = whole_page(lister).await;
+            if *lists_key_prefix
+                && matches!(&result, Err(err) if err.kind() == ErrorKind::PermissionDenied)
+            {
+                // An access policy can allow the directory but deny a key prefix.
+                *lists_key_prefix = false;
+                let mut args = self.walk.args.clone();
+                args.set_recursive(true);
+                *lister = self.walk.inner.list(&self.walk.ctx, root, args)?;
+                result = whole_page(lister).await;
+                if !matches!(&result, Err(err) if err.kind() == ErrorKind::PermissionDenied) {
+                    self.walk.key_prefix_denied.store(true, Ordering::Release);
+                }
+            }
+            let page = match result {
                 Ok(page) => page,
                 // A retry sends the request again.
                 Err(err) if err.is_temporary() => return Err(err),
