@@ -96,8 +96,9 @@ impl GlobPattern {
             },
             _ => String::new(),
         };
-        // Backslashes and drive prefixes can have path semantics on some services.
-        if prefix.contains(['\\', ':']) {
+        // Backslashes and drive prefixes can have path semantics on some services, and
+        // MinIO rejects a prefix whose last segment is `.` or `..`.
+        if prefix.contains(['\\', ':']) || matches!(prefix.trim(), "." | "..") {
             String::new()
         } else {
             prefix
@@ -400,6 +401,9 @@ mod tests {
             ("**/x*", &[0, 1], ""),
             ("c:x*", &[0], ""),
             ("a\\\\b*", &[0], ""),
+            (".*", &[0], ""),
+            ("..*", &[0], ""),
+            (".a*", &[0], ".a"),
         ] {
             let pattern_value = GlobPattern::new(pattern).unwrap();
             assert_eq!(

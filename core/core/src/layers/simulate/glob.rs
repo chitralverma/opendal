@@ -206,11 +206,14 @@ impl Walk {
     fn list(&self, path: &str, positions: &[usize], recursive: bool) -> Result<oio::Lister> {
         let mut args = self.args.clone();
         args.set_recursive(recursive);
-        let lister = if recursive {
+        let listed = self.listed_path(path, positions);
+        let lister = if recursive || listed == path {
             self.inner.list(&self.ctx, path, args)?
         } else {
-            self.inner
-                .list(&self.ctx, &self.listed_path(path, positions), args)?
+            Box::new(KeyPrefixLister {
+                lister: self.inner.list(&self.ctx, &listed, args.clone())?,
+                directory: Some((self.inner.clone(), self.ctx.clone(), path.to_owned(), args)),
+            })
         };
         if recursive {
             Ok(Box::new(FilteredLister {
@@ -250,6 +253,30 @@ impl Walk {
 
 /// Return the entries of a listing that ends within its first page, in any
 /// order. Listing order is not guaranteed, so a partial page cannot stand in for the walk.
+/// Lists a key prefix, and lists the whole directory if an access policy denies the prefix.
+struct KeyPrefixLister {
+    lister: oio::Lister,
+    directory: Option<(Servicer, OperationContext, String, OpList)>,
+}
+
+impl List for KeyPrefixLister {
+    async fn next(&mut self) -> Result<Option<oio::Entry>> {
+        match self.lister.next().await {
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                let Some((inner, ctx, path, args)) = self.directory.take() else {
+                    return Err(err);
+                };
+                self.lister = inner.list(&ctx, &path, args)?;
+                self.lister.next().await
+            }
+            result => {
+                self.directory = None;
+                result
+            }
+        }
+    }
+}
+
 async fn whole_page(lister: &mut oio::Lister) -> Result<Option<VecDeque<oio::Entry>>> {
     lister.fetch_page(oio::BufferedEntries).await?;
     let mut entries = VecDeque::new();

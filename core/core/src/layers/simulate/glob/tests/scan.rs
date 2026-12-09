@@ -43,7 +43,7 @@ struct ObjectStore {
     requests: Arc<Mutex<Vec<Request>>>,
 }
 
-type Fail = fn(bool) -> Option<Error>;
+type Fail = fn(&str, bool) -> Option<Error>;
 
 impl ObjectStore {
     /// Return a service that lists after a key and one that cannot.
@@ -115,7 +115,10 @@ impl oio::PageList for Pages {
             self.start_after.clone(),
             self.limit,
         ));
-        if let Some(error) = self.fail.and_then(|fail| fail(self.recursive)) {
+        if let Some(error) = self
+            .fail
+            .and_then(|fail| fail(&self.prefix, self.recursive))
+        {
             return Err(error);
         }
         let prefix = if self.prefix == "/" { "" } else { &self.prefix };
@@ -376,11 +379,20 @@ async fn recursive_page_returns_the_walk_entries() {
             let (probe, rest) = requests.split_first().expect("the probe sends a request");
             assert!(probe.1 && probe.3 == limit, "one recursive request");
             // Either the page holds the whole listing, or the walk lists the same
-            // directories with no more requests.
+            // directories, some by a key prefix, with no more requests.
+            let same_request = |sent: &Request, walk: &Request| {
+                (sent.1, &sent.2, sent.3) == (walk.1, &walk.2, walk.3)
+                    && lists_below(&sent.0, &walk.0)
+            };
             assert!(
                 rest.is_empty()
-                    || (listed_directories(&rest) == listed_directories(&walked)
-                        && rest.len() <= walked.len()),
+                    || (rest.len() <= walked.len()
+                        && rest
+                            .iter()
+                            .all(|sent| walked.iter().any(|walk| same_request(sent, walk)))
+                        && walked
+                            .iter()
+                            .all(|walk| rest.iter().any(|sent| same_request(sent, walk)))),
                 "{path:?} {pattern:?} limit {limit:?}"
             );
             if limit.is_none() {
@@ -393,16 +405,13 @@ async fn recursive_page_returns_the_walk_entries() {
     assert!(whole > 0 && walked_after > 0);
 }
 
-/// The directories of non-recursive requests, without the key prefix of a name.
-fn listed_directories(requests: &[Request]) -> BTreeSet<&str> {
-    requests
-        .iter()
-        .filter(|request| !request.1)
-        .map(|request| match request.0.rfind('/') {
-            Some(index) => &request.0[..=index],
-            None => "/",
-        })
-        .collect()
+/// Whether `listed` is `directory` or a key prefix of one name in it.
+fn lists_below(listed: &str, directory: &str) -> bool {
+    let directory = directory.trim_start_matches('/');
+    listed
+        .trim_start_matches('/')
+        .strip_prefix(directory)
+        .is_some_and(|name| !name.contains('/'))
 }
 
 /// `s/d000/` to `s/d199/` each hold `_meta.json` and `below_each` keys below
@@ -569,8 +578,9 @@ async fn permanent_probe_errors_lead_to_the_walk() {
     let expected = paths(&walk.operator(), "/", "s/*/_meta.json", None).await;
     let walk_requests = walk.take_requests().len();
     // An access policy that allows only delimiter listings.
-    let failing = scan
-        .failing(|recursive| recursive.then(|| Error::new(ErrorKind::PermissionDenied, "denied")));
+    let failing = scan.failing(|_, recursive| {
+        recursive.then(|| Error::new(ErrorKind::PermissionDenied, "denied"))
+    });
     assert_eq!(
         paths(&failing.operator(), "/", "s/*/_meta.json", None).await,
         expected
@@ -579,9 +589,38 @@ async fn permanent_probe_errors_lead_to_the_walk() {
 }
 
 #[tokio::test]
+async fn denied_key_prefixes_list_the_directory() {
+    let [_, walk] = ObjectStore::pair(skewed(0, 0));
+    let expected = paths(&walk.operator(), "/", "s/*/_meta.json", None).await;
+    let walk_requests = walk.take_requests().len();
+    // A policy that allows only `prefix` values that end with `/`.
+    let failing = Arc::new(ObjectStore {
+        keys: walk.keys.clone(),
+        start_after: true,
+        reports_pages: false,
+        empty_pages: 0,
+        fail: Some(|prefix, _| {
+            (!prefix.ends_with('/')).then(|| Error::new(ErrorKind::PermissionDenied, "denied"))
+        }),
+        reversed: false,
+        requests: Arc::default(),
+    });
+    assert_eq!(
+        paths(&failing.operator(), "/", "s/*/_meta.json", None).await,
+        expected
+    );
+    let requests = failing.take_requests();
+    let denied = requests
+        .iter()
+        .filter(|request| request.0.ends_with("_meta.json"));
+    assert_eq!(denied.count(), 200);
+    assert_eq!(requests.len(), walk_requests + 200);
+}
+
+#[tokio::test]
 async fn temporary_probe_errors_reach_the_caller() {
     let [scan, _] = ObjectStore::pair(skewed(0, 0));
-    let failing = scan.failing(|recursive| {
+    let failing = scan.failing(|_, recursive| {
         recursive.then(|| Error::new(ErrorKind::Unexpected, "slow down").set_temporary())
     });
     let err = failing
