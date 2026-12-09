@@ -273,7 +273,7 @@ struct KeyPrefixLister {
 impl List for KeyPrefixLister {
     async fn next(&mut self) -> Result<Option<oio::Entry>> {
         match self.lister.next().await {
-            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            Err(err) if is_directory_permission_denied(&err) => {
                 let Some((inner, ctx, path, args)) = self.directory.take() else {
                     return Err(err);
                 };
@@ -553,15 +553,20 @@ impl List for GuidedLister {
         {
             let mut result = whole_page(lister).await;
             if *lists_key_prefix
-                && matches!(&result, Err(err) if err.kind() == ErrorKind::PermissionDenied)
+                && matches!(&result, Err(err) if is_directory_permission_denied(err))
             {
                 // An access policy can allow the directory but deny a key prefix.
                 *lists_key_prefix = false;
                 let mut args = self.walk.args.clone();
                 args.set_recursive(true);
-                *lister = self.walk.inner.list(&self.walk.ctx, root, args)?;
-                result = whole_page(lister).await;
-                if !matches!(&result, Err(err) if err.kind() == ErrorKind::PermissionDenied) {
+                result = match self.walk.inner.list(&self.walk.ctx, root, args) {
+                    Ok(root_lister) => {
+                        *lister = root_lister;
+                        whole_page(lister).await
+                    }
+                    Err(err) => Err(err),
+                };
+                if !matches!(&result, Err(err) if is_directory_permission_denied(err)) {
                     self.walk.key_prefix_denied.store(true, Ordering::Release);
                 }
             }

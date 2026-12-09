@@ -645,7 +645,7 @@ async fn walks_of_a_key_prefix_list_siblings_ahead() {
     assert!(
         scan.take_requests()
             .iter()
-            .any(|request| request.0 == "p/1")
+            .any(|request| request.0 == "p/1" && !request.1)
     );
 }
 
@@ -673,6 +673,24 @@ async fn denied_key_prefix_probes_list_the_directory() {
         requests,
         [("s/d1".to_owned(), true), ("s/".to_owned(), true)]
     );
+}
+
+#[tokio::test]
+async fn denied_key_prefix_probes_stop_key_prefixes() {
+    let [scan, _] = ObjectStore::pair(skewed(0, 999));
+    let failing = scan.failing(|prefix, _| {
+        (!prefix.ends_with('/')).then(|| Error::new(ErrorKind::PermissionDenied, "denied"))
+    });
+    let expected: Vec<_> = (100..200)
+        .map(|directory| format!("s/d{directory:03}/_meta.json"))
+        .collect();
+    assert_eq!(
+        paths(&failing.operator(), "/", "s/d1*/_meta.json", None).await,
+        expected
+    );
+    let requests = failing.take_requests();
+    let denied = requests.iter().filter(|request| !request.0.ends_with('/'));
+    assert_eq!(denied.count(), 1, "{requests:?}");
 }
 
 #[tokio::test]
