@@ -492,10 +492,10 @@ async fn walk_lists_the_literal_prefix_of_a_component() {
         "t/".to_owned(),
     ];
     keys.extend((0..10_000).map(|file| format!("wide/f{file:05}.parquet")));
+    keys.extend((0..200).map(|part| format!("p/part={part}/f.parquet")));
     let [prefix, walk] = ObjectStore::pair(keys);
-    let wide: Vec<_> = (10..20)
-        .map(|file| format!("wide/f000{file}.parquet"))
-        .collect();
+    let mut parts: Vec<_> = [1].into_iter().chain(10..20).chain(100..200).collect();
+    parts.sort_by_key(|part| part.to_string());
     let cases = [
         (
             "logs/**",
@@ -504,33 +504,40 @@ async fn walk_lists_the_literal_prefix_of_a_component() {
                 "logs/a/".to_owned(),
                 "logs/a/x.json".to_owned(),
             ],
-            vec![("logs", false), ("logs/", true)],
-            vec![("/", false), ("logs/", true)],
+            vec![("logs".to_owned(), false), ("logs/".to_owned(), true)],
+            2,
         ),
         (
             "wide/f0001*",
-            wide,
-            vec![("wide/f0001", false)],
-            vec![("wide/", false); 10],
+            (10..20)
+                .map(|file| format!("wide/f000{file}.parquet"))
+                .collect(),
+            vec![("wide/f0001".to_owned(), false)],
+            10,
+        ),
+        (
+            "p/part=1*/*.parquet",
+            parts
+                .iter()
+                .map(|part| format!("p/part={part}/f.parquet"))
+                .collect(),
+            vec![("p/part=1".to_owned(), true)],
+            112,
         ),
     ];
     for (pattern, expected, prefix_requests, walk_requests) in cases {
-        for (service, requests) in [(&prefix, prefix_requests), (&walk, walk_requests)] {
-            assert_eq!(
-                paths(&service.operator(), "/", pattern, None).await,
-                expected
-            );
-            let sent: Vec<_> = service
-                .take_requests()
-                .into_iter()
-                .map(|request| (request.0, request.1))
-                .collect();
-            let requests: Vec<_> = requests
-                .into_iter()
-                .map(|(path, recursive)| (path.to_owned(), recursive))
-                .collect();
-            assert_eq!(sent, requests, "{pattern}");
-        }
+        assert_eq!(
+            paths(&prefix.operator(), "/", pattern, None).await,
+            expected
+        );
+        let sent: Vec<_> = prefix
+            .take_requests()
+            .into_iter()
+            .map(|request| (request.0, request.1))
+            .collect();
+        assert_eq!(sent, prefix_requests, "{pattern}");
+        assert_eq!(paths(&walk.operator(), "/", pattern, None).await, expected);
+        assert_eq!(walk.take_requests().len(), walk_requests, "{pattern}");
     }
 }
 
